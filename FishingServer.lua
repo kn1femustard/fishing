@@ -32,7 +32,7 @@ type Session = {				-- stores an active fishing sessions for players. a session 
 	FishStats: Types.FishStats?,
 	FishWeight: number?,
 	FishValue: number?,
-	
+
 	OriginalWalkSpeed: number?,
 	OriginalJumpPower: number?,
 
@@ -58,7 +58,7 @@ local function chooseFish(luck: number): (string?, Types.FishStats?)		-- chooses
 	for _, fishStats in FishData do
 		totalWeight += fishStats.Rarity
 	end
-	
+
 	if totalWeight <= 0 then
 		return nil, nil
 	end
@@ -75,7 +75,7 @@ local function chooseFish(luck: number): (string?, Types.FishStats?)		-- chooses
 	if not fishName then
 		return nil, nil
 	end
-	
+
 	return fishName, FishData[fishName]
 end
 -- randomizing the fish weight based off the fish stats that contains min weight and max weight
@@ -136,6 +136,11 @@ end
 -- creates the fishing line between the rod and the bobber
 local function createLine(rod: Tool, bobber: BasePart): Beam?
 	local handle = rod:FindFirstChild("Handle")	-- checking the rod's handle
+	-- if the handle is not found, then the line cannot be created
+	if not handle then
+		return nil
+	end
+	
 	local rodAttachment = handle:FindFirstChild("Point") -- the attachment point where the line will start
 	local bobberAttachment = bobber:FindFirstChild("LineAttachment") -- the end point
 	-- creating a fishing line between the rod and the bobber
@@ -185,20 +190,41 @@ local function cleanupSession(player: Player)
 	local session = Sessions[player]
 
 	if not session then return	end
-	
+
 	local character = player.Character
 	local humanoid = character:FindFirstChildOfClass("Humanoid")
 	humanoid.WalkSpeed = session.OriginalWalkSpeed or 16
 	humanoid.JumpPower = session.OriginalJumpPower or 50
-
-	session.UnequipConnection:Disconnect()
-	session.Beam:Destroy()
-	session.Bobber:Destroy()
-
+	-- checks for each connections. if it exists, then disconnect
+	if session.UnequipConnection then
+		session.UnequipConnection:Disconnect()
+	end
+	
+	if session.Beam then
+		session.Beam:Destroy()
+	end
+	
+	if session.Bobber then
+		session.Bobber:Destroy()
+	end
+	
 	Sessions[player] = nil
 end
 -- detecting the remote event
 CastEvent.OnServerEvent:Connect(function(player: Player, zone: BasePart?, hitPosition: Vector3)
+	-- addedd security checks, so it wont fully trust client
+	if typeof(zone) ~= "Instance" or not zone:IsA("BasePart") then
+		return
+	end
+
+	if typeof(hitPosition) ~= "Vector3" then
+		return
+	end
+	-- validate if zone is a part of fishingzones
+	if not zone:IsDescendantOf(FishingZones) then
+		return
+	end
+	
 	local existingSession = Sessions[player]
 	-- a safety check to make sure the player is already in a fishing session
 	if existingSession then
@@ -216,18 +242,32 @@ CastEvent.OnServerEvent:Connect(function(player: Player, zone: BasePart?, hitPos
 	if not zone or not zone:IsDescendantOf(FishingZones) then
 		return
 	end
-
+	--checks if there is a player, and if player is not dead
 	local character = player.Character
+	if not character then
+		return
+	end
+	
 	local rootPart = character:FindFirstChild("HumanoidRootPart")
 	local humanoid = character:FindFirstChildOfClass("Humanoid")
 	
+	if not rootPart or not humanoid or humanoid.Health <= 0 then
+		return
+	end
+	
 	local originalWalkSpeed = humanoid.WalkSpeed
 	local originalJumpPower = humanoid.JumpPower
-	
+
 	humanoid.WalkSpeed = 0
 	humanoid.JumpPower = 0
 
 	local rod, rodStats = getEquippedRod(player)
+	
+	-- verifying rod and rodstats and if player is holding a rod or not
+	if not rod or not rodStats then
+		return
+	end
+	
 	local direction = hitPosition - rootPart.Position
 	local distance = direction.Magnitude
 
@@ -254,7 +294,7 @@ CastEvent.OnServerEvent:Connect(function(player: Player, zone: BasePart?, hitPos
 	local fishWeight = generateWeight(fishStats)
 
 	local fishValue = calculateValue(fishStats, fishWeight)
-	
+
 	local session: Session = {
 		Rod = rod,
 		Zone = zone,
@@ -268,7 +308,7 @@ CastEvent.OnServerEvent:Connect(function(player: Player, zone: BasePart?, hitPos
 		FishStats = fishStats,
 		FishWeight = fishWeight,
 		FishValue = fishValue,
-		
+
 		OriginalWalkSpeed = originalWalkSpeed,
 		OriginalJumpPower = originalJumpPower,
 
@@ -289,9 +329,9 @@ CastEvent.OnServerEvent:Connect(function(player: Player, zone: BasePart?, hitPos
 			cleanupSession(player)
 		end
 	end)
-	
+
 	game.ReplicatedStorage.Events.Catch:FireClient(player, "Casted")
-	
+
 	task.delay(getBiteDelay(rodStats.LureSpeed), function()
 		local currentSession = Sessions[player]
 		-- checking for an active session
@@ -325,9 +365,9 @@ end)
 CatchEvent.OnServerEvent:Connect(function(player: Player, success: boolean)
 	local session = Sessions[player]
 	-- safety check to make sure the player just caught a fish or not, based off the code where we enable this on the session on top
-	if not session.HasBite then
+	if not session or not session.HasBite then -- added stronger nil check
 		return
-	end	
+	end
 	-- if the minigame returns as a success, then the player catches the fish
 	if success then
 		Utils.CreateHighlight(player.Character,.5)
@@ -335,15 +375,15 @@ CatchEvent.OnServerEvent:Connect(function(player: Player, success: boolean)
 		-- fires a client to create a notification event
 		CatchEvent:FireClient(player, "Catch", {FishName = session.FishName, FishWeight = session.FishWeight})
 		-- a path to the fish's data template	
-		local dataTemplate = game.ServerStorage:FindFirstChild("FishData")
+		local dataTemplate = ServerStorage:FindFirstChild("FishData")
 		-- creating the fish tool
 		local fish = Instance.new("Tool")
 		fish.Name = session.FishName
 		fish:SetAttribute("Item", "Fish")
 		fish.RequiresHandle = true
 		-- finding the fishmodel
-		local fishModel = ReplicatedStorage.Assets.Fishes:FindFirstChild(session.FishName)
-		
+		local fishModel = FishModels:FindFirstChild(session.FishName)
+
 		if fishModel then
 			local handle = fishModel:FindFirstChild("Handle")
 			-- if handle is not found, will warn the player in the output
@@ -360,14 +400,14 @@ CatchEvent.OnServerEvent:Connect(function(player: Player, success: boolean)
 			-- getting the stats of the captured fish
 			local fishStats = session.FishStats
 			local weight = session.FishWeight or 0
-			
+
 			if fishStats then
 				local progress = math.clamp((weight - fishStats.MinWeight) / (fishStats.MaxWeight - fishStats.MinWeight), 0, 1)
 				-- so this is used to scale the fish, basically i stored the fish's scale in an attribute, so when i made a system where it saves the player's fishes on leaving, it can grab the data from the attribute and re-scale the fish
 				local scale = 0.8 + progress * 0.7
 
 				handle.Size *= scale
-				
+
 				fish:SetAttribute("Scale", scale)
 			end
 
@@ -385,7 +425,7 @@ CatchEvent.OnServerEvent:Connect(function(player: Player, success: boolean)
 			fish:Destroy()
 			warn("Fish model not found:", session.FishName)
 		end
-	-- if the minigame returns as a failure, then the player doesn't catch the fish
+		-- if the minigame returns as a failure, then the player doesn't catch the fish
 	else
 		Utils.PlaySound(ReplicatedStorage.Assets.Sounds.Fail,player.Character.HumanoidRootPart)
 		CatchEvent:FireClient(player, "Failed")
@@ -395,6 +435,11 @@ CatchEvent.OnServerEvent:Connect(function(player: Player, success: boolean)
 end)
 -- event connection for npc dialogues
 game.ReplicatedStorage.Events.FishServer.OnServerEvent:Connect(function(player, action)
+	-- validating if action is a string
+	if typeof(action) ~= "string" then
+		return
+	end
+	
 	local char = player.Character
 	local leaderstats = player:FindFirstChild("leaderstats")
 	-- if the player triggered the dialogue based off these values
@@ -407,7 +452,7 @@ game.ReplicatedStorage.Events.FishServer.OnServerEvent:Connect(function(player, 
 			local data = instance:FindFirstChild("Data")
 			local value = data:FindFirstChild("Value")
 			local weight = data:FindFirstChild("Weight")
-			
+
 			game.ReplicatedStorage.Events.FishServer:FireClient( player, "Appraise", {Name = instance.Name, Weight = weight.Value, Value = value.Value})
 			break
 		end
@@ -415,6 +460,7 @@ game.ReplicatedStorage.Events.FishServer.OnServerEvent:Connect(function(player, 
 	elseif action == "SellHand" then
 		local character = player.Character
 		for _, instance in character:GetChildren() do
+			-- last time i sent the application, i accidentally reused the same logic for appraise. so this time non-fish tools won't go through
 			if not instance:IsA("Tool") and instance:GetAttribute("Item") ~= "Fish" then
 				continue
 			end
@@ -445,7 +491,7 @@ game.ReplicatedStorage.Events.FishServer.OnServerEvent:Connect(function(player, 
 				end
 			end
 		end
-		
+
 		sellContainer(player.Character)
 		sellContainer(player.Backpack)
 
