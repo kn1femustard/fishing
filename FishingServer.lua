@@ -255,9 +255,6 @@ CastEvent.OnServerEvent:Connect(function(player: Player, zone: BasePart?, hitPos
 		return
 	end
 	
-	local originalWalkSpeed = humanoid.WalkSpeed
-	local originalJumpPower = humanoid.JumpPower
-
 	humanoid.WalkSpeed = 0
 	humanoid.JumpPower = 0
 
@@ -267,6 +264,9 @@ CastEvent.OnServerEvent:Connect(function(player: Player, zone: BasePart?, hitPos
 	if not rod or not rodStats then
 		return
 	end
+	
+	local originalWalkSpeed = humanoid.WalkSpeed
+	local originalJumpPower = humanoid.JumpPower
 	
 	local direction = hitPosition - rootPart.Position
 	local distance = direction.Magnitude
@@ -285,8 +285,13 @@ CastEvent.OnServerEvent:Connect(function(player: Player, zone: BasePart?, hitPos
 	local fishName, fishStats = chooseFish(finalLuck)
 
 	if not fishName or not fishStats then
-		bobber:Destroy()
-		beam:Destroy()
+		if bobber then
+			bobber:Destroy()
+		end
+		
+		if beam then
+			beam:Destroy()
+		end
 
 		return
 	end
