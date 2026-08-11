@@ -23,6 +23,12 @@ local BITE_EVENT = Events.Bite
 local CATCH_EVENT = Events.Catch
 local FISH_SERVER_EVENT = Events.FishServer
 
+--[[ a player can only have one active fishing session at a time.
+	keeping the temporary state in one structure makes cancellation and
+	cleanup predictable instead of scattering fishing state across multiple
+	tables and connections.
+]]
+
 type Session = {
 	Rod: Tool,
 	Zone: BasePart,
@@ -44,7 +50,12 @@ type Session = {
 }
 
 local Sessions: {[Player]: Session} = {}
--- the exponent gives high-tier rods more of a chance to catch a fish instead of reducing the bite delay linearly
+
+--[[ the exponential curve makes improvements to LureSpeed more noticeable on stronger
+	rods without making the minimum bite delay immediately reachable.
+	this grants high-tier rods faster bites while preserving some random-ness.
+]]
+
 local function getBiteDelay(lureSpeed: number): number
 	local progress = math.clamp((lureSpeed - 1) / 99, 0, 1)
 	local curve = progress ^ 0.7
@@ -67,10 +78,19 @@ local function chooseFish(luck: number): (string?, FishingTypes.FishStats?)
 		return nil, nil
 	end
 	
+	--[[ convert the rarity values into normalized percentages for the chance module.
+		keeping the raw rarity values in FishData means designers can
+		rebalance fish without changing this selection logic.
+	]]
+	
 	for fishName, fishStats in FishData do
 		weightedTable[fishName] = (fishStats.Rarity / totalWeight) * 100
 	end
-	-- utilizing the chance module to choose a fish based off the weighted percentages
+	
+	--[[ luck is applied by the picker rather than manually modifying each fish's
+		rarity, keeping rod/zone bonuses separate from the base fish data.
+	]]
+	
 	local picker = Chance.new(weightedTable)
 	picker:SetLuck(luck)
 
@@ -102,7 +122,12 @@ local function getEquippedRod(player: Player): (Tool?, any?)
 		if not instance:IsA("Tool") then
 			continue
 		end
-
+		
+		--[[ rods are identified through roddata rather than relying on attributes
+			stored on the tool. this keeps balance values centralized and prevents
+			clients from modifying a tool attribute to change its stats.
+		]]
+		
 		local rodStats = RodData[instance.Name]
 
 		if rodStats then
@@ -114,6 +139,10 @@ local function getEquippedRod(player: Player): (Tool?, any?)
 end
 
 local function clampToZone(zone: BasePart, position: Vector3): Vector3
+	--[[ convert the requested world position into the zone's local space so the
+		bounds can be checked correctly even when the fishing zone is rotated.
+		the result is converted back into world space after clamping.
+	]]
 	local localPosition = zone.CFrame:PointToObjectSpace(position)
 	local halfSize = zone.Size / 2
 
@@ -121,6 +150,10 @@ local function clampToZone(zone: BasePart, position: Vector3): Vector3
 end
 
 local function createBobber(position: Vector3): Part
+	--[[ the bobber is created at the specified position and then immediately anchored.
+		its created in the server so its position and lifetime remains tied to the
+		player's session, rather than trusting the client-created object.
+	]]
 	local bobber = Instance.new("Part")
 	bobber.Name = "Bobber"
 	bobber.Shape = Enum.PartType.Ball
@@ -185,19 +218,30 @@ local function castBobber(rod: Tool, targetPosition: Vector3): (Part, Beam?)
 	local connection
 	connection = RunService.Heartbeat:Connect(function()
 		local alpha = math.clamp((tick() - startTime) / duration, 0, 1)
-		-- creates an arc between the start and end position using the midpoint by utilizing a bezier curve. using the formula P(t) = (1-t)^2 A + 2(1-t)t B + t^2 C, where A is the rod tip, B is the midpoint, and C is the landing position
+		
+		--[[ creates an arc between the start and end position using the midpoint by utilizing a bezier curve. 
+			using the formula P(t) = (1-t)^2 A + 2(1-t)t B + t^2 C,
+			where A is the rod tip, B is the midpoint, and C is the landing position.
+		]]
+		
 		bobber.Position = (1 - alpha)^2 * startPosition + 	2 * (1 - alpha) * alpha * midpoint + alpha^2 * targetPosition
-		-- disconnects once the alpha is 1, meaning the bobber has reached the target position
+		-- disconnects once the alpha is 1, meaning the bobber has reached the target position.
 		if alpha >= 1 then
 			connection:Disconnect()
-			bobber.Position = targetPosition + Vector3.new(0, 0.5, 0)	-- slightly above the water surface to keep it visible
+			-- we place it slightly above the water surface to keep it visible.
+			bobber.Position = targetPosition + Vector3.new(0, 0.5, 0)	
 		end
 	end)
 
 	return bobber, beam
 end
--- function to clear the session if we want to cancel the fishing at some point
+
 local function cleanupSession(player: Player)
+	--[[ centralized cleanup for every way a fishing session can end:
+		reeling, catching, failing, unequipping, dying, or leaving the game.
+		keeping cleanup in one function prevents temporary objects, connections,
+		and modified movement values from being left behind.
+	]]
 	local session = Sessions[player]
 
 	if not session then return	end
@@ -226,6 +270,10 @@ local function cleanupSession(player: Player)
 end
 
 CAST_EVENT.OnServerEvent:Connect(function(player: Player, zone: BasePart?, hitPosition: Vector3)
+	--[[ all cast parameters originate from the client, so validate their types
+		before using them. remoteevent arguments cannot be trusted simply because
+		the client normally sends the expected values.
+	]]
 	if typeof(zone) ~= "Instance" or not zone:IsA("BasePart") then
 		return
 	end
@@ -233,10 +281,20 @@ CAST_EVENT.OnServerEvent:Connect(function(player: Player, zone: BasePart?, hitPo
 	if typeof(hitPosition) ~= "Vector3" then
 		return
 	end
-	-- validate if zone is a part of fishingzones
+	
+	--[[ a valid part is not necessarily a valid fishing zone. restrict the
+		reference to the server-owned fishing zones hierarchy so clients cannot
+		supply random parts and gain access to unrelated zone attributes.
+	]]
+	
 	if not zone:IsDescendantOf(FISHING_ZONES) then
 		return
 	end
+	
+	--[[ castomg again while waiting for a bite acts as a reel/cancel request.
+		once a bite has happened, ignore additional casts so the client cannot
+		interrupt or bypass the active catch state.
+	]]
 	
 	local existingSession = Sessions[player]
 	if existingSession then
@@ -275,6 +333,11 @@ CAST_EVENT.OnServerEvent:Connect(function(player: Player, zone: BasePart?, hitPo
 	humanoid.WalkSpeed = 0
 	humanoid.JumpPower = 0
 	
+	--[[ the client provides the intended target, but the server calculates the
+	 	final cast position. This prevents modified clients from bypassing the
+		rod's maximum cast distance.
+	]]
+	
 	local direction = hitPosition - rootPart.Position
 	local distance = direction.Magnitude
 
@@ -283,12 +346,28 @@ CAST_EVENT.OnServerEvent:Connect(function(player: Player, zone: BasePart?, hitPo
 	if distance > rodStats.CastDistance then
 		targetPosition = rootPart.Position + direction.Unit * rodStats.CastDistance
 	end
-
+	
+	--[[  the clamp to zone function works as a boundary,
+		so the bobber fits inside the fishing zone, while also
+		respects the rod's range distance
+	]]
+	
 	targetPosition = clampToZone(zone, targetPosition)
 	local bobber, beam = castBobber(rod, targetPosition)
+	
+	--[[ rod luck and zone luck are multiplicative so both the player's equipment
+		and the location can contribute to fish rarity without modifying either
+		configuration at runtime.
+	]]
+	
 	local zoneLuck = tonumber(zone:GetAttribute("LuckMultiplier")) or 1
 	local finalLuck = rodStats.Luck * zoneLuck
-
+	
+	--[[ the fish, weight, and value are generated when the bite is created rather
+		than after the minigame. the minigame determines whether the player
+		catches the selected fish, not which fish they receive.
+	]]
+	
 	local fishName, fishStats = chooseFish(finalLuck)
 
 	if not fishName or not fishStats then
@@ -329,7 +408,7 @@ CAST_EVENT.OnServerEvent:Connect(function(player: Player, zone: BasePart?, hitPo
 	}
 
 	Sessions[player] = session
-	-- if the rod is unequipped, the fishing session is cancelled
+	-- if the rod is unequipped, the fishing session is cancelled.
 	session.UnequipConnection = rod.AncestryChanged:Connect(function()
 		local currentCharacter = player.Character
 
@@ -344,7 +423,7 @@ CAST_EVENT.OnServerEvent:Connect(function(player: Player, zone: BasePart?, hitPo
 	end)
 
 	CATCH_EVENT:FireClient(player, "Casted")
-
+	-- utilizing bite delay, while also taking note of the rod's lure speed
 	task.delay(getBiteDelay(rodStats.LureSpeed), function()
 		local currentSession = Sessions[player]
 		if not currentSession then
@@ -370,7 +449,8 @@ CAST_EVENT.OnServerEvent:Connect(function(player: Player, zone: BasePart?, hitPo
 				upTween.Completed:Wait()
 			end
 		end
-		BITE_EVENT:FireClient(player, rodStats, currentSession.FishStats) -- this will be fired to a client, where it handles the hold minigame
+		-- this will be fired to a client, where it handles the hold minigame
+		BITE_EVENT:FireClient(player, rodStats, currentSession.FishStats)
 	end)
 end)
 
@@ -390,9 +470,13 @@ CATCH_EVENT.OnServerEvent:Connect(function(player: Player, success: boolean)
 		Utils.PlaySound(ReplicatedStorage.Assets.Sounds.Catch,player.Character.HumanoidRootPart)
 		
 		CATCH_EVENT:FireClient(player, "Catch", {FishName = session.FishName, FishWeight = session.FishWeight})
-		-- a path to the fish's data template	
+		
 		local dataTemplate = FISH_DATA_TEMPLATE
-		-- creating the fish tool
+		
+		--[[ fishes are represented as tools so they integrate with roblox's inventory
+			system, while the item attribute allows other systems to identify them.
+		]]
+		
 		local fish = Instance.new("Tool")
 		fish.Name = session.FishName
 		fish:SetAttribute("Item", "Fish")
@@ -404,13 +488,16 @@ CATCH_EVENT.OnServerEvent:Connect(function(player: Player, success: boolean)
 			if not handle then
 				warn("Handle missing for fish:", session.FishName)
 				fish:Destroy()
+				cleanupSession(player)
 				return
 			end
 			
 			handle = handle:Clone()
 			
 			local gripAttachment = handle:FindFirstChild("GripAttachment")
-			fish.Grip = gripAttachment.CFrame
+			if gripAttachment and gripAttachment:IsA("Attachment") then
+				fish.Grip = gripAttachment.CFrame
+			end
 			-- getting the stats of the captured fish
 			local fishStats = session.FishStats
 			local weight = session.FishWeight or 0
@@ -467,7 +554,7 @@ FISH_SERVER_EVENT.OnServerEvent:Connect(function(player, action)
 			local data = instance:FindFirstChild("Data")
 			local value = data:FindFirstChild("Value")
 			local weight = data:FindFirstChild("Weight")
-
+			
 			FISH_SERVER_EVENT:FireClient( player, "Appraise", {Name = instance.Name, Weight = weight.Value, Value = value.Value})
 			break
 		end
@@ -479,12 +566,15 @@ FISH_SERVER_EVENT.OnServerEvent:Connect(function(player, action)
 				continue
 			end
 			
+			--[[ read the value before destroying the tool, because the tool's data folder
+				contains the fish's stored value.
+			]]
 			local data = instance:FindFirstChild("Data")
 			local value = data:FindFirstChild("Value")
 
 			instance:Destroy()
 			leaderstats.Cash.Value += value.Value
-
+			
 			FISH_SERVER_EVENT:FireClient(player, "SellHand", {Name = instance.Name, Value = value.Value})
 			break
 		end
@@ -508,13 +598,17 @@ FISH_SERVER_EVENT.OnServerEvent:Connect(function(player, action)
 
 		sellContainer(player.Character)
 		sellContainer(player.Backpack)
-
+		
 		leaderstats.Cash.Value += totalValue
-
+		
 		FISH_SERVER_EVENT:FireClient(player, "SellAll", {FishCount = fishCount, TotalValue = totalValue})
 	end
 end)
-
+--[[ in case if players left or disconnected while fishing,
+	this function handles the responsibility to clean up their
+	fishing session. therefore, there are no fishing-related
+	residual from the player that has left the server.
+]]
 Players.PlayerRemoving:Connect(function(player)
 	cleanupSession(player)
 end)
