@@ -269,6 +269,201 @@ local function cleanupSession(player: Player)
 	Sessions[player] = nil
 end
 
+--[[ creates the fish tool upon successful catch. it works by checking the fish caught from
+	the current session and made it act as a handle for roblox's default tool system. it also
+	stores the fish value and weight in values inside FishData for selling and appraisal.
+	fishweight is stored inside attribute for data saving purposes. upon rejoining, it will
+	rescale the handle based off the fish's weight.
+]]
+
+local function createFish(player: Player, session: Session): Tool?
+	local fishName = session.FishName
+	local fishModel = fishName and FISH_MODELS:FindFirstChild(fishName)
+
+	if not fishModel then
+		warn("Fish model not found:", fishName)
+		return nil
+	end
+
+	local handle = fishModel:FindFirstChild("Handle")
+
+	if not handle or not handle:IsA("BasePart") then
+		warn("Handle missing for fish:", fishName)
+		return nil
+	end
+
+	local fish = Instance.new("Tool")
+	fish.Name = fishName
+	fish.RequiresHandle = true
+	fish:SetAttribute("Item", "Fish")
+
+	local clonedHandle = handle:Clone()
+	local fishStats = session.FishStats
+	local weight = session.FishWeight or 0
+
+	if fishStats then
+		local weightRange = fishStats.MaxWeight - fishStats.MinWeight
+		local progress = math.clamp((weight - fishStats.MinWeight) / weightRange, 0, 1)
+
+		local scale = 0.8 + progress * 0.7
+
+		clonedHandle.Size *= scale
+		fish:SetAttribute("Scale", scale)
+	end
+
+	local gripAttachment = clonedHandle:FindFirstChild("GripAttachment")
+
+	if gripAttachment and gripAttachment:IsA("Attachment") then
+		fish.Grip = gripAttachment.CFrame
+	end
+
+	clonedHandle.Parent = fish
+	
+	local data = FISH_DATA_TEMPLATE:Clone()
+	data.Name = "Data"
+	data.Parent = fish
+
+	data.Value.Value = session.FishValue or 0
+	data.Weight.Value = weight
+
+	return fish
+end
+
+--[[ appraises the fish currently equipped by the player. the server reads the fish's data
+	folder rather than trusting the client to provide the fish's weight or value. since both affect the player's economy.
+	therefore it must remain server-authoritative.
+]]
+
+local function appraiseFish(player: Player)
+	local character = player.Character
+	if not character then
+		return
+	end
+
+	for _, instance in character:GetChildren() do
+		if not instance:IsA("Tool") then
+			continue
+		end
+
+		if instance:GetAttribute("Item") ~= "Fish" then
+			continue
+		end
+
+		local data = instance:FindFirstChild("Data")
+		if not data then
+			return
+		end
+
+		local value = data:FindFirstChild("Value")
+		local weight = data:FindFirstChild("Weight")
+
+		if not value or not weight then
+			return
+		end
+
+		FISH_SERVER_EVENT:FireClient(player, "Appraise", {Name = instance.Name, Weight = weight.Value, Value = value.Value})
+		return
+	end
+end
+
+--[[ sells the fish currently held by the player. the fish's stored value is read before the tool is destroyed.
+	this prevents the inventory item from being removed before its economic value has been transferred to the 
+	player's cash balance.
+]]
+
+local function sellHeldFish(player: Player)
+	local character = player.Character
+	if not character then
+		return
+	end
+
+	local leaderstats = player:FindFirstChild("leaderstats")
+	local cash = leaderstats and leaderstats:FindFirstChild("Cash")
+
+	if not cash then
+		return
+	end
+
+	for _, instance in character:GetChildren() do
+		if not instance:IsA("Tool") then
+			continue
+		end
+
+		if instance:GetAttribute("Item") ~= "Fish" then
+			continue
+		end
+
+		local data = instance:FindFirstChild("Data")
+		local value = data and data:FindFirstChild("Value")
+
+		if not value then
+			return
+		end
+
+		local fishName = instance.Name
+		local fishValue = value.Value
+
+		instance:Destroy()
+		cash.Value += fishValue
+
+		FISH_SERVER_EVENT:FireClient(player, "SellHand", {Name = fishName, Value = fishValue})
+		return
+	end
+end
+
+--[[ sells every fish owned by the player .the player's character and backpack are processed separately because
+	an equipped tool exists under the character while an unequipped tool exists under the backpack. instead of modifying cash
+	once for every fish, the values are accumulated first and applied as a single transaction.
+]]
+
+local function sellAllFish(player: Player)
+	local leaderstats = player:FindFirstChild("leaderstats")
+	local cash = leaderstats and leaderstats:FindFirstChild("Cash")
+
+	if not cash then
+		return
+	end
+
+	local totalValue = 0
+	local fishCount = 0
+
+	local function processContainer(container: Instance)
+		for _, instance in container:GetChildren() do
+			if not instance:IsA("Tool") then
+				continue
+			end
+
+			if instance:GetAttribute("Item") ~= "Fish" then
+				continue
+			end
+
+			local data = instance:FindFirstChild("Data")
+			local value = data and data:FindFirstChild("Value")
+
+			if not value then
+				continue
+			end
+
+			totalValue += value.Value
+			fishCount += 1
+
+			instance:Destroy()
+		end
+	end
+
+	local character = player.Character
+
+	if character then
+		processContainer(character)
+	end
+
+	processContainer(player.Backpack)
+
+	cash.Value += totalValue
+
+	FISH_SERVER_EVENT:FireClient(player, "SellAll", {FishCount = fishCount, TotalValue = totalValue})
+end
+
 CAST_EVENT.OnServerEvent:Connect(function(player: Player, zone: BasePart?, hitPosition: Vector3)
 	--[[ all cast parameters originate from the client, so validate their types
 		before using them. remoteevent arguments cannot be trusted simply because
@@ -347,7 +542,7 @@ CAST_EVENT.OnServerEvent:Connect(function(player: Player, zone: BasePart?, hitPo
 		targetPosition = rootPart.Position + direction.Unit * rodStats.CastDistance
 	end
 	
-	--[[  the clamp to zone function works as a boundary,
+	--[[ the clamp to zone function works as a boundary,
 		so the bobber fits inside the fishing zone, while also
 		respects the rod's range distance
 	]]
@@ -449,7 +644,7 @@ CAST_EVENT.OnServerEvent:Connect(function(player: Player, zone: BasePart?, hitPo
 				upTween.Completed:Wait()
 			end
 		end
-		-- this will be fired to a client, where it handles the hold minigame
+		
 		BITE_EVENT:FireClient(player, rodStats, currentSession.FishStats)
 	end)
 end)
@@ -465,150 +660,52 @@ CATCH_EVENT.OnServerEvent:Connect(function(player: Player, success: boolean)
 		return
 	end
 	
-	if success then
-		Utils.CreateHighlight(player.Character,.5)
-		Utils.PlaySound(ReplicatedStorage.Assets.Sounds.Catch,player.Character.HumanoidRootPart)
-		
-		CATCH_EVENT:FireClient(player, "Catch", {FishName = session.FishName, FishWeight = session.FishWeight})
-		
-		local dataTemplate = FISH_DATA_TEMPLATE
-		
-		--[[ fishes are represented as tools so they integrate with roblox's inventory
-			system, while the item attribute allows other systems to identify them.
-		]]
-		
-		local fish = Instance.new("Tool")
-		fish.Name = session.FishName
-		fish:SetAttribute("Item", "Fish")
-		fish.RequiresHandle = true
-		local fishModel = FISH_MODELS:FindFirstChild(session.FishName)
-
-		if fishModel then
-			local handle = fishModel:FindFirstChild("Handle")
-			if not handle then
-				warn("Handle missing for fish:", session.FishName)
-				fish:Destroy()
-				cleanupSession(player)
-				return
-			end
-			
-			handle = handle:Clone()
-			
-			local gripAttachment = handle:FindFirstChild("GripAttachment")
-			if gripAttachment and gripAttachment:IsA("Attachment") then
-				fish.Grip = gripAttachment.CFrame
-			end
-			-- getting the stats of the captured fish
-			local fishStats = session.FishStats
-			local weight = session.FishWeight or 0
-
-			if fishStats then
-				local progress = math.clamp((weight - fishStats.MinWeight) / (fishStats.MaxWeight - fishStats.MinWeight), 0, 1)
-				-- so this is used to scale the fish, basically i stored the fish's scale in an attribute, so when i made a system where it saves the player's fishes on leaving, it can grab the data from the attribute and re-scale the fish
-				local scale = 0.8 + progress * 0.7
-
-				handle.Size *= scale
-
-				fish:SetAttribute("Scale", scale)
-			end
-
-			handle.Parent = fish
-			-- cloning a fish data template to save the fish's infos
-			local data = dataTemplate:Clone()
-			data.Name = "Data"
-			data.Parent = fish
-
-			data.Value.Value = session.FishValue or 0
-			data.Weight.Value = weight
-
-			fish.Parent = player.Backpack
-		else
-			fish:Destroy()
-			warn("Fish model not found:", session.FishName)
-		end
-		-- if the minigame returns as a failure, then the player doesn't catch the fish
-	else
-		Utils.PlaySound(ReplicatedStorage.Assets.Sounds.Fail,player.Character.HumanoidRootPart)
+	if not success then
+		Utils.PlaySound(Assets.Sounds.Fail, player.Character.PrimaryPart)
 		CATCH_EVENT:FireClient(player, "Failed")
+		cleanupSession(player)
+		return
 	end
+
+	local fish = createFish(player, session)
+	
+	if not fish then
+		cleanupSession(player)
+		return
+	end
+
+	fish.Parent = player.Backpack
+
+	CATCH_EVENT:FireClient(player, "Catch", {FishName = session.FishName, FishWeight = session.FishWeight})
 
 	cleanupSession(player)
 end)
-FISH_SERVER_EVENT.OnServerEvent:Connect(function(player, action)
+
+--[[ this event acts as the networking entry point for inventory actions related to fishing.
+	the client only sends an action name. it never supplies the fish, weight, value, or cash amount. 
+	each operation retrieves its data from server-owned instances before performing the requested action.
+]]
+
+FISH_SERVER_EVENT.OnServerEvent:Connect(function(player: Player, action: string)
 	if typeof(action) ~= "string" then
 		return
 	end
-	
-	local char = player.Character
-	if not char then
+
+	if action == "Appraise" then
+		appraiseFish(player)
 		return
 	end
-	
-	local leaderstats = player:FindFirstChild("leaderstats")
-	if action == "Appraise" then
-		for _, instance in char:GetChildren() do
-			if not instance:IsA("Tool") or instance:GetAttribute("Item") ~= "Fish" then
-				continue
-			end
-			-- getting the fish data that the player is currently holding
-			local data = instance:FindFirstChild("Data")
-			local value = data:FindFirstChild("Value")
-			local weight = data:FindFirstChild("Weight")
-			
-			FISH_SERVER_EVENT:FireClient( player, "Appraise", {Name = instance.Name, Weight = weight.Value, Value = value.Value})
-			break
-		end
 
-	elseif action == "SellHand" then
-		local character = player.Character
-		for _, instance in character:GetChildren() do
-			if not instance:IsA("Tool") or instance:GetAttribute("Item") ~= "Fish" then
-				continue
-			end
-			
-			--[[ read the value before destroying the tool, because the tool's data folder
-				contains the fish's stored value.
-			]]
-			local data = instance:FindFirstChild("Data")
-			local value = data:FindFirstChild("Value")
+	if action == "SellHand" then
+		sellHeldFish(player)
+		return
+	end
 
-			instance:Destroy()
-			leaderstats.Cash.Value += value.Value
-			
-			FISH_SERVER_EVENT:FireClient(player, "SellHand", {Name = instance.Name, Value = value.Value})
-			break
-		end
-	elseif action == "SellAll" then
-		local totalValue = 0
-		local fishCount = 0
-
-		local function sellContainer(container)
-			for _, instance in ipairs(container:GetChildren()) do
-				if instance:IsA("Tool") and instance:GetAttribute("Item") == "Fish" then
-					local data = instance:FindFirstChild("Data")
-					local value = data:FindFirstChild("Value")
-					-- adding the value of the fish to the total value and increasing the fish count
-					totalValue += value.Value
-					fishCount += 1
-
-					instance:Destroy()
-				end
-			end
-		end
-
-		sellContainer(player.Character)
-		sellContainer(player.Backpack)
-		
-		leaderstats.Cash.Value += totalValue
-		
-		FISH_SERVER_EVENT:FireClient(player, "SellAll", {FishCount = fishCount, TotalValue = totalValue})
+	if action == "SellAll" then
+		sellAllFish(player)
 	end
 end)
---[[ in case if players left or disconnected while fishing,
-	this function handles the responsibility to clean up their
-	fishing session. therefore, there are no fishing-related
-	residual from the player that has left the server.
-]]
+
 Players.PlayerRemoving:Connect(function(player)
 	cleanupSession(player)
 end)
