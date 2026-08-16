@@ -203,36 +203,62 @@ end
 
 local function castBobber(rod: Tool, targetPosition: Vector3): (Part, Beam?)
 	local handle = rod:FindFirstChild("Handle")
+
+	if not handle or not handle:IsA("BasePart") then
+		return createBobber(targetPosition), nil
+	end
+
 	local attachment = handle:FindFirstChild("Point")
-	
+
+	if not attachment or not attachment:IsA("Attachment") then
+		return createBobber(targetPosition), nil
+	end
+
 	local startPosition = attachment.WorldPosition
-	
 	local bobber = createBobber(startPosition)
 	local beam = createLine(rod, bobber)
-	
+
+	--[[ the midpoint acts as the control point for the bezier curve.
+		raising its Y position makes the bobber travel upwards before
+		falling towards the target, giving the cast a more natural arc.
+	]]
+
 	local midpoint = (startPosition + targetPosition) / 2 + Vector3.new(0, 8, 0)
-	
+
 	local duration = 0.4
 	local startTime = time()
 
 	local connection
 	connection = RunService.Heartbeat:Connect(function()
-		local alpha = math.clamp((tick() - startTime) / duration, 0, 1)
-		
-		--[[ creates an arc between the start and end position using the midpoint by utilizing a bezier curve. 
-			using the formula P(t) = (1-t)^2 A + 2(1-t)t B + t^2 C,
-			where A is the rod tip, B is the midpoint, and C is the landing position.
+		local elapsed = time() - startTime
+		local alpha = math.clamp(elapsed / duration, 0, 1)
+
+		--[[ the inverse represents how much influence the starting point
+			still has over the bobber's position. as alpha approaches 1,
+			the target position becomes more influential.
 		]]
-		
-		bobber.Position = (1 - alpha)^2 * startPosition + 	2 * (1 - alpha) * alpha * midpoint + alpha^2 * targetPosition
-		-- disconnects once the alpha is 1, meaning the bobber has reached the target position.
+
+		local inverse = 1 - alpha
+
+		--[[ quadratic bezier interpolation is used here to smoothly move
+			the bobber from the rod to the target. the midpoint controls
+			the height of the arc without requiring physics or a projectile.
+		]]
+
+		local position = (inverse * inverse) * startPosition + (2 * inverse * alpha) * midpoint + (alpha * alpha) * targetPosition
+
+		bobber.Position = position
+
+		--[[ once the animation reaches its final point, the heartbeat
+			connection is no longer needed and can be disconnected.
+			the small Y offset keeps the bobber slightly above the water.
+		]]
+
 		if alpha >= 1 then
 			connection:Disconnect()
-			-- we place it slightly above the water surface to keep it visible.
-			bobber.Position = targetPosition + Vector3.new(0, 0.5, 0)	
+			bobber.Position = targetPosition + Vector3.new(0, 0.5, 0)
 		end
 	end)
-
 	return bobber, beam
 end
 
